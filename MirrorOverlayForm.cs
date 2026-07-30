@@ -15,12 +15,19 @@ namespace MonitorMirror;
 /// </summary>
 internal sealed class MirrorOverlayForm : Form
 {
-    private const int FrameIntervalMs = 33; // ~30 fps
-
     private readonly Screen _targetScreen;
-    private readonly System.Windows.Forms.Timer _timer;
-    private Bitmap? _frame;
-    private Graphics? _captureGraphics;
+    private readonly object _frameLock = new();
+
+    // Double-buffered: the capture thread always writes into whichever bitmap is
+    // NOT currently referenced by _displayFrame, then swaps the reference under
+    // _frameLock. That keeps the lock held only for the swap itself (nanoseconds)
+    // instead of for the whole capture, so OnPaint never stalls waiting on it.
+    private Bitmap? _bufferA;
+    private Bitmap? _bufferB;
+    private Bitmap? _displayFrame;
+
+    private Thread? _captureThread;
+    private volatile bool _running;
 
     public event Action? RevertedByClick;
     public event Action<Exception>? CaptureFailed;
@@ -37,9 +44,6 @@ internal sealed class MirrorOverlayForm : Form
         TopMost = true;
         ShowInTaskbar = false;
         Text = "MonitorMirror overlay";
-
-        _timer = new System.Windows.Forms.Timer { Interval = FrameIntervalMs };
-        _timer.Tick += (_, _) => CaptureAndRedraw();
 
         MouseDown += (_, _) => HandleClick();
     }
@@ -66,23 +70,39 @@ internal sealed class MirrorOverlayForm : Form
     public void StartMirroring()
     {
         var bounds = _targetScreen.Bounds;
-        _frame = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
-        _captureGraphics = Graphics.FromImage(_frame);
+        _bufferA = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
+        _bufferB = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
+        _displayFrame = _bufferA;
 
         Bounds = bounds;
         Show();
-        CaptureAndRedraw();
-        _timer.Start();
+
+        _running = true;
+        _captureThread = new Thread(CaptureLoop)
+        {
+            IsBackground = true,
+            Name = "MonitorMirror-Capture",
+            Priority = ThreadPriority.AboveNormal,
+        };
+        _captureThread.Start();
     }
 
     public void StopMirroring()
     {
-        _timer.Stop();
+        _running = false;
+        _captureThread?.Join(500);
+        _captureThread = null;
+
         Hide();
-        _captureGraphics?.Dispose();
-        _captureGraphics = null;
-        _frame?.Dispose();
-        _frame = null;
+
+        lock (_frameLock)
+        {
+            _displayFrame = null;
+            _bufferA?.Dispose();
+            _bufferA = null;
+            _bufferB?.Dispose();
+            _bufferB = null;
+        }
     }
 
     private void HandleClick()
@@ -91,25 +111,116 @@ internal sealed class MirrorOverlayForm : Form
         RevertedByClick?.Invoke();
     }
 
-    private void CaptureAndRedraw()
+    /// <summary>
+    /// Runs on a dedicated background thread using DXGI Desktop Duplication, which
+    /// hands us frames straight from the GPU's composited output and blocks inside
+    /// AcquireNextFrame until the display actually changes (or times out) - so it
+    /// naturally paces itself to the real refresh rate without a manual sleep loop,
+    /// and does no work at all while the desktop is static.
+    /// </summary>
+    private void CaptureLoop()
     {
-        if (_frame == null || _captureGraphics == null)
+        const int AcquireTimeoutMs = 200;
+
+        DesktopDuplicationCapture capture;
+        try
+        {
+            var bounds = _targetScreen.Bounds;
+            capture = new DesktopDuplicationCapture(_targetScreen.DeviceName, bounds.Width, bounds.Height);
+        }
+        catch (Exception ex)
+        {
+            RaiseCaptureFailed(ex);
+            return;
+        }
+
+        var captureTarget = _bufferB!;
+        try
+        {
+            while (_running)
+            {
+                bool gotFrame;
+                try
+                {
+                    gotFrame = capture.TryCaptureFrame(captureTarget, AcquireTimeoutMs);
+                }
+                catch (DesktopDuplicationAccessLostException)
+                {
+                    capture.Dispose();
+                    var bounds = _targetScreen.Bounds;
+                    capture = new DesktopDuplicationCapture(_targetScreen.DeviceName, bounds.Width, bounds.Height);
+                    continue;
+                }
+
+                if (!gotFrame)
+                {
+                    continue;
+                }
+
+                lock (_frameLock)
+                {
+                    if (_displayFrame == null)
+                    {
+                        break;
+                    }
+
+                    _displayFrame = captureTarget;
+                }
+
+                captureTarget = ReferenceEquals(captureTarget, _bufferA) ? _bufferB! : _bufferA!;
+                RequestRepaint();
+            }
+        }
+        catch (Exception ex)
+        {
+            RaiseCaptureFailed(ex);
+        }
+        finally
+        {
+            capture.Dispose();
+        }
+    }
+
+    private void RequestRepaint()
+    {
+        if (!_running || !IsHandleCreated)
         {
             return;
         }
 
         try
         {
-            _captureGraphics.CopyFromScreen(_targetScreen.Bounds.Location, Point.Empty, _targetScreen.Bounds.Size, CopyPixelOperation.SourceCopy);
+            BeginInvoke(new Action(Invalidate));
         }
-        catch (Exception ex)
+        catch (ObjectDisposedException)
         {
-            StopMirroring();
-            CaptureFailed?.Invoke(ex);
+        }
+        catch (InvalidOperationException)
+        {
+        }
+    }
+
+    private void RaiseCaptureFailed(Exception ex)
+    {
+        if (!IsHandleCreated)
+        {
             return;
         }
 
-        Invalidate();
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                StopMirroring();
+                CaptureFailed?.Invoke(ex);
+            }));
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (InvalidOperationException)
+        {
+        }
     }
 
     protected override void OnPaintBackground(PaintEventArgs e)
@@ -119,24 +230,25 @@ internal sealed class MirrorOverlayForm : Form
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        if (_frame == null)
+        lock (_frameLock)
         {
-            return;
-        }
+            if (_displayFrame == null)
+            {
+                return;
+            }
 
-        var g = e.Graphics;
-        g.TranslateTransform(_frame.Width, 0);
-        g.ScaleTransform(-1, 1);
-        g.DrawImageUnscaled(_frame, 0, 0);
+            var g = e.Graphics;
+            g.TranslateTransform(_displayFrame.Width, 0);
+            g.ScaleTransform(-1, 1);
+            g.DrawImageUnscaled(_displayFrame, 0, 0);
+        }
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            _timer.Dispose();
-            _captureGraphics?.Dispose();
-            _frame?.Dispose();
+            StopMirroring();
         }
 
         base.Dispose(disposing);
