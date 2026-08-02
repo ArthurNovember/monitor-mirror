@@ -93,6 +93,15 @@ internal sealed class MirrorOverlayForm : Form
         _captureThread?.Join(500);
         _captureThread = null;
 
+        // MouseDown implicitly grabs mouse capture on this window so it would still get
+        // MouseUp even if the pointer moved elsewhere before release. Since HandleClick
+        // hides the window synchronously from within that same MouseDown, the capture
+        // never gets released via the normal MouseUp path - it stays stuck on this
+        // (now hidden) HWND, so Windows keeps routing every subsequent click anywhere on
+        // any monitor to it instead of whatever the user actually clicked on. Releasing
+        // it here restores normal click routing everywhere else.
+        Capture = false;
+
         Hide();
 
         lock (_frameLock)
