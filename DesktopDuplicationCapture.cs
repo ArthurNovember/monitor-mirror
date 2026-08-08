@@ -138,19 +138,35 @@ internal sealed class DesktopDuplicationCapture : IDisposable
         return true;
     }
 
-    private void CopyToBitmap(MappedSubresource mapped, Bitmap bitmap)
+    /// <summary>
+    /// Copies the captured frame into <paramref name="bitmap"/>, flipping it
+    /// horizontally in the same pass. Doing the mirror here - once, per row, on this
+    /// background thread - means the UI thread's OnPaint can be a plain untransformed
+    /// blit instead of an affine-transformed GDI+ draw, which is the more expensive of
+    /// the two ways to touch every pixel of a full-monitor frame every time it changes.
+    ///
+    /// Reads and writes go straight through native pointers (one pixel is exactly one
+    /// uint - BGRA - so reversing by uint reverses pixel order without disturbing the
+    /// byte order within a pixel) instead of round-tripping each row through a managed
+    /// array: one pass over the frame instead of copy-in, reverse, copy-out.
+    /// </summary>
+    private unsafe void CopyToBitmap(MappedSubresource mapped, Bitmap bitmap)
     {
         var rect = new Rectangle(0, 0, _width, _height);
         var bits = bitmap.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
         try
         {
-            var rowBytes = (UIntPtr)(_width * 4);
             var srcRowPitch = (int)mapped.RowPitch;
+            var dstStride = bits.Stride;
+            var width = _width;
             for (var y = 0; y < _height; y++)
             {
-                var src = mapped.DataPointer + y * srcRowPitch;
-                var dst = bits.Scan0 + y * bits.Stride;
-                NativeMethods.CopyMemory(dst, src, rowBytes);
+                var srcRow = (uint*)(mapped.DataPointer + y * srcRowPitch);
+                var dstRow = (uint*)(bits.Scan0 + y * dstStride);
+                for (var x = 0; x < width; x++)
+                {
+                    dstRow[x] = srcRow[width - 1 - x];
+                }
             }
         }
         finally
