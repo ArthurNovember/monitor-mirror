@@ -52,6 +52,32 @@ internal static class NativeMethods
         public byte AlphaFormat;
     }
 
+    public const uint DIB_RGB_COLORS = 0;
+    public const uint BI_RGB = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BITMAPINFOHEADER
+    {
+        public uint biSize;
+        public int biWidth;
+        public int biHeight;
+        public ushort biPlanes;
+        public ushort biBitCount;
+        public uint biCompression;
+        public uint biSizeImage;
+        public int biXPelsPerMeter;
+        public int biYPelsPerMeter;
+        public uint biClrUsed;
+        public uint biClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BITMAPINFO
+    {
+        public BITMAPINFOHEADER bmiHeader;
+        public uint bmiColors;
+    }
+
     // PROCESS_INFORMATION_CLASS.ProcessPowerThrottling. Lets a process opt out of
     // EcoQoS - the automatic CPU-frequency/efficiency-core throttling Windows applies
     // to whatever it judges to be a "background" process (broadly: not the foreground
@@ -101,6 +127,9 @@ internal static class NativeMethods
 
     [DllImport("gdi32.dll")]
     public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO pbmi, uint usage, out IntPtr ppvBits, IntPtr hSection, uint offset);
 
     [DllImport("gdi32.dll")]
     public static extern bool DeleteDC(IntPtr hdc);

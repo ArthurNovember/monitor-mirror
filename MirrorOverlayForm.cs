@@ -1,4 +1,3 @@
-using System.Drawing.Imaging;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -68,7 +67,14 @@ internal sealed class MirrorOverlayForm : Form
     private readonly Screen _targetScreen;
     private readonly object _frameLock = new();
 
-    private Bitmap? _displayFrame;
+    private DibBuffer? _displayFrame;
+
+    // Created once and reused for every PresentCurrentFrame call - recreating a memory
+    // DC every frame (the original UpdateLayeredWindow implementation did, via
+    // CreateCompatibleDC/DeleteDC around every single present) is pure waste once frames
+    // are already DIB-backed (see DibBuffer): presenting a different buffer is just a
+    // SelectObject away, no new DC needed.
+    private IntPtr _presentDC;
 
     // 0 means "not mirroring". Otherwise identifies the one capture session that is
     // currently allowed to publish frames; bumped by every StartSession call (normal
@@ -323,8 +329,8 @@ internal sealed class MirrorOverlayForm : Form
         const int AcquireTimeoutMs = 200;
 
         var bounds = _targetScreen.Bounds;
-        var bufferA = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
-        var bufferB = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
+        var bufferA = DibBuffer.Create(bounds.Width, bounds.Height);
+        var bufferB = DibBuffer.Create(bounds.Width, bounds.Height);
 
         DesktopDuplicationCapture capture;
         try
@@ -347,7 +353,7 @@ internal sealed class MirrorOverlayForm : Form
                 bool gotFrame;
                 try
                 {
-                    gotFrame = capture.TryCaptureFrame(captureTarget, AcquireTimeoutMs);
+                    gotFrame = capture.TryCaptureFrame(captureTarget.Bitmap, AcquireTimeoutMs);
                 }
                 catch (DesktopDuplicationAccessLostException)
                 {
@@ -463,7 +469,7 @@ internal sealed class MirrorOverlayForm : Form
     /// whichever buffer _displayFrame does NOT currently reference, and only reassigns
     /// _displayFrame (making the buffer we're about to present a write target again)
     /// under the same lock (see CaptureLoop) - so holding it here for the full
-    /// GetHbitmap+UpdateLayeredWindow duration is what guarantees the capture thread
+    /// SelectObject+UpdateLayeredWindow duration is what guarantees the capture thread
     /// can't start overwriting this exact frame out from under us mid-present.
     /// </summary>
     private void PresentCurrentFrame()
@@ -480,29 +486,36 @@ internal sealed class MirrorOverlayForm : Form
                 return;
             }
 
-            // _displayFrame is already flipped (see class remarks) and fully opaque
-            // (Format32bppRgb, no real alpha channel) - ULW_OPAQUE tells Windows to
-            // ignore per-pixel alpha and just use the RGB values directly, so no
-            // premultiplied-alpha DIB section is needed.
-            var hBitmap = _displayFrame.GetHbitmap();
-            var screenDC = NativeMethods.GetDC(IntPtr.Zero);
-            var memDC = NativeMethods.CreateCompatibleDC(screenDC);
-            var oldBitmap = NativeMethods.SelectObject(memDC, hBitmap);
+            // _displayFrame.HBitmap *is* the DIB section the capture thread wrote the
+            // flipped frame into (see DibBuffer) - selecting it directly is what lets
+            // this skip the Bitmap.GetHbitmap() call (a full extra frame copy) the
+            // original UpdateLayeredWindow implementation needed.
+            _presentDC = _presentDC != IntPtr.Zero ? _presentDC : NativeMethods.CreateCompatibleDC(IntPtr.Zero);
+            var oldBitmap = NativeMethods.SelectObject(_presentDC, _displayFrame.HBitmap);
             try
             {
-                var size = new NativeMethods.SIZE { cx = _displayFrame.Width, cy = _displayFrame.Height };
-                var srcPoint = new NativeMethods.POINT { X = 0, Y = 0 };
-                var dstPoint = new NativeMethods.POINT { X = Bounds.X, Y = Bounds.Y };
-                var blend = new NativeMethods.BLENDFUNCTION { SourceConstantAlpha = 255 };
-                NativeMethods.UpdateLayeredWindow(
-                    Handle, screenDC, ref dstPoint, ref size, memDC, ref srcPoint, 0, ref blend, NativeMethods.ULW_OPAQUE);
+                var screenDC = NativeMethods.GetDC(IntPtr.Zero);
+                try
+                {
+                    var size = new NativeMethods.SIZE { cx = _displayFrame.Bitmap.Width, cy = _displayFrame.Bitmap.Height };
+                    var srcPoint = new NativeMethods.POINT { X = 0, Y = 0 };
+                    var dstPoint = new NativeMethods.POINT { X = Bounds.X, Y = Bounds.Y };
+                    // _displayFrame is already flipped (see class remarks) and fully
+                    // opaque - ULW_OPAQUE tells Windows to ignore per-pixel alpha and
+                    // just use the RGB values directly, so the DIB section doesn't need
+                    // a real (premultiplied) alpha channel.
+                    var blend = new NativeMethods.BLENDFUNCTION { SourceConstantAlpha = 255 };
+                    NativeMethods.UpdateLayeredWindow(
+                        Handle, screenDC, ref dstPoint, ref size, _presentDC, ref srcPoint, 0, ref blend, NativeMethods.ULW_OPAQUE);
+                }
+                finally
+                {
+                    NativeMethods.ReleaseDC(IntPtr.Zero, screenDC);
+                }
             }
             finally
             {
-                NativeMethods.SelectObject(memDC, oldBitmap);
-                NativeMethods.DeleteDC(memDC);
-                NativeMethods.ReleaseDC(IntPtr.Zero, screenDC);
-                NativeMethods.DeleteObject(hBitmap);
+                NativeMethods.SelectObject(_presentDC, oldBitmap);
             }
         }
     }
@@ -514,6 +527,11 @@ internal sealed class MirrorOverlayForm : Form
             StopMirroring();
             _keepAliveRepaint?.Dispose();
             _affinityRefresh?.Dispose();
+            if (_presentDC != IntPtr.Zero)
+            {
+                NativeMethods.DeleteDC(_presentDC);
+                _presentDC = IntPtr.Zero;
+            }
         }
 
         base.Dispose(disposing);
